@@ -1,6 +1,7 @@
 import { Octokit } from "@octokit/rest"
 import { WebhookClient, MessageCreateOptions } from "discord.js"
 import { getRepos } from "../lib/getRepos"
+import { extractIssueBountyAmount, formatBountyText } from "../lib/issueBounty"
 
 const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN })
 
@@ -14,6 +15,8 @@ interface Issue {
     login: string
   }
   created_at: string
+  body?: string | null
+  comments?: number
 }
 
 async function getRecentIssues(repo: string): Promise<Issue[]> {
@@ -32,15 +35,36 @@ async function getRecentIssues(repo: string): Promise<Issue[]> {
   return data.filter((issue) => !issue.pull_request && new Date(issue.created_at) >= new Date(sixtyMinutesAgo)) as Issue[]
 }
 
+async function getIssueComments(repo: string, issueNumber: number) {
+  const [owner, repoName] = repo.split("/")
+  const { data } = await octokit.issues.listComments({
+    owner,
+    repo: repoName,
+    issue_number: issueNumber,
+    per_page: 100,
+  })
+
+  return data
+}
+
 async function notifyDiscord(issues: Issue[], repo: string) {
   if (issues.length === 0) return
 
-  const messageContent = `New issues in ${repo}:\n` + 
-    issues.map(issue => `• #${issue.number} ${issue.title} by ${issue.user.login} - <${issue.html_url}>`).join('\n')
+  const issueLines = await Promise.all(
+    issues.map(async (issue) => {
+      const comments = (issue.comments ?? 0) > 0 ? await getIssueComments(repo, issue.number) : []
+      const bountyAmount = extractIssueBountyAmount(issue.body, comments)
+      const bountySuffix = bountyAmount > 0 ? ` • ${formatBountyText(bountyAmount)}` : ""
+
+      return `• #${issue.number} ${issue.title} by ${issue.user.login}${bountySuffix} - <${issue.html_url}>`
+    }),
+  )
+
+  const messageContent = `New issues in ${repo}:\n${issueLines.join("\n")}`
 
   const messageOptions: MessageCreateOptions = {
     content: messageContent,
-    allowedMentions: { parse: [] }  // This prevents link previews
+    allowedMentions: { parse: [] },
   }
 
   await discordWebhook.send(messageOptions)
